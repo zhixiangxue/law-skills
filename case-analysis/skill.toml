@@ -1,0 +1,16 @@
+# case-analysis skill metadata — travels with the skill directory, read by
+# the agent stack when the skill is loaded. This mirrors the mortgage-skills
+# convention (skill.toml + SKILL.md + scripts/) so a future migration to the
+# law-skills market repo is a straight directory move.
+
+[skill]
+name = "案件分析 (Case Analysis)"
+description = "分析案卷材料，输出结构化案件图谱（当事人/诉请/关系/事件/证据/争议焦点）+ 时效判定 + 诉讼费测算"
+version = "0.1.0"
+
+# Whether uv sync is allowed for this skill (some skills are doc-only).
+installable = true
+
+# Whether the skill is loaded into agents on first install.
+# The user can override this in skill.local.toml.
+default_enabled = true

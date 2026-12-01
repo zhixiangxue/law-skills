@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Skill device-local state — never travels with the repo.
+*/uv.lock
+*/skill.local.toml

@@ -1,0 +1,21 @@
+[project]
+name = "case-analysis"
+version = "0.1.0"
+description = "Case analysis skill for Law Work: structured case graph, limitation periods, court fees"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "chakpy",
+    "pytest",
+    "pytest-asyncio",
+    "pyyaml",
+]
+
+[tool.uv.sources]
+# chak-ai lives next to the law-skills repo (same layout as mortgage-skills).
+chakpy = { path = "../../chak-ai", editable = true }
+
+[tool.uv]
+package = false
