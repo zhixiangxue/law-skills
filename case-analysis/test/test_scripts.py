@@ -1,7 +1,8 @@
-"""Deterministic unit tests for the three case-analysis scripts.
+"""Deterministic unit tests for the case-analysis scripts and schema.
 
-No LLM involved — these pin the statutory math and schema rules so a
-refactor can never silently change a number. Run from the skill dir:
+No LLM involved — these pin the statutory math and the CaseGraph
+validation rules so a refactor can never silently change a number or a
+schema rule. Run from the skill dir:
 
     .venv/bin/python -m pytest test/test_scripts.py -v
 """
@@ -12,14 +13,16 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS = SKILL_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SKILL_DIR))
 
 import limitation_calc  # noqa: E402
 import court_fee_calc  # noqa: E402
-import graph_validate  # noqa: E402
+from schema import CaseGraph  # noqa: E402
 
 
 # ── limitation_calc ─────────────────────────────────────────────────────────
@@ -169,14 +172,7 @@ def test_halving():
     assert out["fees"][0]["fee"] == 5_650  # 11300 // 2
 
 
-# ── graph_validate ───────────────────────────────────────────────────────────
-
-def _validate(graph: dict) -> tuple[int, dict]:
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPTS / "graph_validate.py")],
-        input=json.dumps(graph), capture_output=True, text=True)
-    return proc.returncode, json.loads(proc.stdout)
-
+# ── CaseGraph schema ───────────────────────────────────────────────────────
 
 def _valid_graph() -> dict:
     return {
@@ -187,7 +183,8 @@ def _valid_graph() -> dict:
                     {"id": "P2", "name": "某公司", "role": "defendant",
                      "kind": "company"}],
         "claims": [{"id": "C1", "type": "payment",
-                    "description": "支付货款", "amount": 100000}],
+                    "description": "支付货款", "amount": 100000,
+                    "party": "P1", "against": "P2"}],
         "relations": [{"id": "R1", "from": "P1", "to": "P2",
                        "type": "contract"}],
         "events": [{"id": "E1", "date": "2023-03-01", "title": "签约"}],
@@ -195,44 +192,49 @@ def _valid_graph() -> dict:
                       "proves": ["C1"]}],
         "issues": [{"id": "I1", "title": "金额争议", "claims": ["C1"]}],
         "limitation": [{"claim": "C1", "verdict": "in-time",
-                        "expiry": "2026-06-01"}],
-        "fees": [{"claim": "C1", "fee": 2300}],
+                        "period_years": 3, "expiry": "2026-06-01"}],
+        "fees": [{"claim": "C1", "fee": 2300, "amount": 100000}],
     }
 
 
 def test_valid_graph_passes():
-    code, out = _validate(_valid_graph())
-    assert code == 0
-    assert out["ok"] is True
+    CaseGraph.model_validate(_valid_graph())
 
 
 def test_missing_required_sections():
-    code, out = _validate({"schema": 1, "case": "x"})
-    assert code == 1
-    assert any("required" in e for e in out["errors"])
+    with pytest.raises(ValidationError):
+        CaseGraph.model_validate({"schema": 1, "case": "x"})
 
 
 def test_dangling_relation_reference():
     graph = _valid_graph()
     graph["relations"] = [{"id": "R1", "from": "P1", "to": "P99",
                            "type": "contract"}]
-    _, out = _validate(graph)
-    assert any("unknown party" in e for e in out["errors"])
+    with pytest.raises(ValidationError, match="unknown party"):
+        CaseGraph.model_validate(graph)
 
 
 def test_bad_event_date():
     graph = _valid_graph()
     graph["events"] = [{"id": "E1", "date": "2023/03/01", "title": "x"}]
-    _, out = _validate(graph)
-    assert any("YYYY-MM-DD" in e for e in out["errors"])
+    with pytest.raises(ValidationError):
+        CaseGraph.model_validate(graph)
 
 
 def test_bad_verdict_enum():
     graph = _valid_graph()
     graph["limitation"] = [{"claim": "C1", "verdict": "maybe",
-                            "expiry": "2026-06-01"}]
-    _, out = _validate(graph)
-    assert any("verdict" in e for e in out["errors"])
+                            "period_years": 3, "expiry": "2026-06-01"}]
+    with pytest.raises(ValidationError):
+        CaseGraph.model_validate(graph)
+
+
+def test_relation_from_alias():
+    """The JSON key is `from` (alias); the field is `from_`."""
+    graph = CaseGraph.model_validate(_valid_graph())
+    assert graph.relations[0].from_ == "P1"
+    dumped = graph.model_dump(mode="json", by_alias=True)
+    assert dumped["relations"][0]["from"] == "P1"
 
 
 # ── direct function imports (same math, no subprocess) ──────────────────────
@@ -251,5 +253,6 @@ def test_fee_property_direct():
     assert out["fee"] == 11_300
 
 
-def test_validate_direct_ok():
-    assert graph_validate.validate(_valid_graph()) == []
+def test_casegraph_direct_ok():
+    graph = CaseGraph.model_validate(_valid_graph())
+    assert graph.case == "测试案件"

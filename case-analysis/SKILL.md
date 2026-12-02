@@ -1,73 +1,46 @@
 ---
 name: case-analysis
-description: 分析一宗案件的案卷材料，输出结构化案件图谱（case-graph.json：当事人、诉请、法律关系、事实时间线、证据、争议焦点），并对每个诉请做诉讼时效判定与诉讼费测算。在当事人要求分析案情、评估案件风险、梳理案件关系，或需要案件结构数据供文书起草/证据核查等下游任务使用时触发。
+description: 分析一宗案件的案卷目录（任意数量、任意格式的案卷文件），输出结构化案件图谱（CaseGraph：当事人、诉请、法律关系、事实时间线、证据、争议焦点），并对每个诉请做诉讼时效判定与诉讼费测算。在当事人要求分析案情、评估案件风险、梳理案件关系，或需要案件结构数据供文书起草/证据核查等下游任务使用时触发。
 ---
 
 # 案件分析 (Case Analysis)
 
-把一宗案件的案卷材料（case.yaml、起诉/应诉材料、证据、合同、往来记录等）转化为一份结构化案件图谱。图谱是唯一权威产出：前端用它渲染案件关系图，文书起草、证据核查、档案生成等下游任务直接读它做进一步推理。
+把一宗案件的案卷目录（起诉/应诉材料、证据、合同、往来记录等，任意数量、任意格式的文件）转化为一份结构化案件图谱（CaseGraph）。图谱是唯一权威产出：你的最终回复里必须完整给出结构化数据与中文摘要。**本 skill 只产出数据结构**——文件产物（`case-graph.json` / `case-graph.html`）与渲染由宿主在收集结构化输出后生成（参考实现见 `examples/`，skill 语义之外的宿主侧代码），你不需要写文件，也不需要调用渲染脚本。
+
+**边界约定**：本 skill 只定义分析流程、图谱 schema 与确定性计算脚本。案卷文件怎么读（PDF、扫描件、图片、Excel 等具体格式的处理）由宿主工具完成——调用哪个工具、如何处理具体格式，由你根据案卷情况自行决定。渲染、文件落盘等展示/持久化动作是宿主侧的职责（参考实现见 `examples/`），不属于本 skill。
 
 ## 分析流程
 
-1. **通读案卷**：先列目录（filesystem-list_dir / filesystem-tree）摸清案卷结构，再读 case.yaml 和关键材料；不要凭文件名猜内容。
-2. **抽取结构化事实**：按下方 schema 逐项抽取 parties / claims / relations / events / evidence。
-3. **时效判定**：对每个诉请调用 `limitation_calc.py`（确定性脚本），把结果写入 limitation[]。
-4. **诉讼费测算**：对有金额的诉请调用 `court_fee_calc.py`（确定性脚本），把结果写入 fees[]。
-5. **争议焦点归纳**：对比双方主张，归纳 issues[]。
-6. **校验与落盘**：把完整图谱 JSON 交给 `graph_validate.py` 校验，通过后写入 `cases/<slug>/analysis/case-graph.json`；再给律师一份简明中文摘要（不要贴原始 JSON）。
+1. **摸清案卷**：用可用的文件系统工具列出案卷目录，弄清案卷里有哪些文件；不要凭文件名猜内容。
+2. **通读材料**：用可用的文件读取工具逐个读取案卷材料（起诉状/答辩状、合同、对账单、流水、聊天记录、生效裁判文书等），事实以材料记载为准。
+3. **抽取结构化事实**：按下方 schema 逐项抽取 parties / claims / relations / events / evidence。
+4. **时效判定**：对每个诉请调用 `limitation_calc.py`（确定性脚本），把结果写入 limitation[]。
+5. **诉讼费测算**：对有金额的诉请调用 `court_fee_calc.py`（确定性脚本），把结果写入 fees[]。
+6. **争议焦点归纳**：对比双方主张，归纳 issues[]。
+7. **输出**：在最终回复中完整给出结构化数据（当事人、诉请、关系、事件、证据、争议焦点、每个诉请的时效判定与诉讼费数字），并附一段简明中文摘要。文件产物由宿主在收集结构化输出后生成——你不需要写文件，也不需要调用渲染脚本。
 
-## 图谱 schema（case-graph.json）
+## 图谱结构（结构化输出）
 
-```json
-{
-  "schema": 1,
-  "case": "案件名称",
-  "parties": [
-    {"id": "P1", "name": "张三", "role": "plaintiff", "kind": "individual", "note": "..."}
-  ],
-  "claims": [
-    {"id": "C1", "type": "payment", "description": "要求被告支付货款 75 万元",
-     "amount": 750000, "legal_basis": "《民法典》第 626 条", "party": "P1", "against": "P2"}
-  ],
-  "relations": [
-    {"id": "R1", "from": "P1", "to": "P2", "type": "contract",
-     "description": "2023-03 签订《采购合同》", "start": "2023-03-01", "end": null}
-  ],
-  "events": [
-    {"id": "E1", "date": "2023-03-01", "title": "签订采购合同",
-     "description": "...", "parties": ["P1", "P2"], "evidence": ["V1"]}
-  ],
-  "evidence": [
-    {"id": "V1", "name": "采购合同.pdf", "path": "cases/<slug>/2-evidence/采购合同.pdf",
-     "form": "document", "proves": ["C1"], "note": "原件核对无误"}
-  ],
-  "issues": [
-    {"id": "I1", "title": "货款金额是否包含违约金",
-     "claims": ["C1"], "summary": "原告主张…，被告认为…"}
-  ],
-  "limitation": [
-    {"claim": "C1", "period_years": 3, "basis": "《民法典》第 188 条",
-     "start": "2023-06-01", "expiry": "2026-05-31",
-     "interruptions": [{"date": "2024-01-15", "type": "demand", "note": "催款函"}],
-     "verdict": "in-time"}
-  ],
-  "fees": [
-    {"claim": "C1", "amount": 750000, "fee": 11300, "halved": false,
-     "breakdown": "分段累计明细（见脚本输出）"}
-  ]
-}
-```
+分析结果是一张图：**节点表 + 边表**。宿主通过 chak 结构化输出（`returns=CaseGraph`）收集，类型、枚举、日期格式与引用完整性由 schema（Pydantic 模型）强制校验——你按下面的语义填充，引用必须指向已存在的节点，否则校验失败。
 
-**字段约定**：
+**节点**：
 
-- `parties[].role`：`plaintiff`（原告/申请人）| `defendant`（被告/被申请人）| `third`（第三人）
-- `parties[].kind`：`individual` | `company` | `organization`
-- `claims[].type`：`payment`（给付之诉）| `confirmation`（确认之诉）| `change`（变更之诉）
-- `relations[].type`：`contract` | `tort` | `employment` | `family` | `property` | `loan` | `other`
-- `evidence[].form`：`document` | `electronic` | `witness` | `physical` | `audio_video`
+- `parties[]` 当事人。`role`：`plaintiff`（原告/申请人）| `defendant`（被告/被申请人）| `third`（第三人）；`kind`：`individual` | `company` | `organization`
+- `claims[]` 诉请。`type`：`payment`（给付之诉）| `confirmation`（确认之诉）| `change`（变更之诉）；`amount` 人民币元数字，无金额置 null；`party`/`against` 指向当事人节点
+- `events[]` 事实时间线。`date` 一律 `YYYY-MM-DD`；`parties`/`evidence` 指向对应节点
+- `evidence[]` 证据。`form`：`document` | `electronic` | `witness` | `physical` | `audio_video`；`path` 填文件在案卷目录内的实际相对路径；`proves` 指向被证明的诉请节点
+- `issues[]` 争议焦点。`claims` 指向涉及的诉请节点
+
+**边**：
+
+- `relations[]` 当事人关系边（`from`→`to` 指向当事人节点）。`type`：`contract` | `tort` | `employment` | `family` | `property` | `loan` | `other`；`start`/`end` 为日期或 null
+- `limitation[]`、`fees[]` 挂到诉请节点上，`claim` 指向诉请节点
+
+**约定**：
+
+- `id` 用 `P1/C1/R1/E1/V1/I1` 形式；金额一律数字不带千分位；日期一律 `YYYY-MM-DD`
 - `limitation[].verdict`：`in-time`（在时效内）| `expired`（已过时效）| `borderline`（临界，需人工确认）
-- 金额一律为数字（人民币元），不带千分位；日期一律 `YYYY-MM-DD`。
-- `id` 引用用 `P1/C1/R1/E1/V1/I1` 形式；能确定出处的内容务必写 `legal_basis` / `path`，不确定的字段置 `null` 或留空，不要编造。
+- 能确定出处的内容务必写 `legal_basis` / `path`；不确定的字段置 `null` 或留空，不要编造
 
 ## 确定性脚本（禁止心算）
 
@@ -102,16 +75,9 @@ echo '{"claims": [{"claim_id": "C1", "case_type": "property", "amount": 750000}]
 - `preservation_amount` 为财产保全金额（0 表示未申请保全）
 - 脚本按《诉讼费用交纳办法》（国务院令第 481 号）分段累计，输出费用明细
 
-### graph_validate.py — 图谱校验
-
-```bash
-echo '<case-graph.json 内容>' | python scripts/graph_validate.py
-```
-
-输出 `{"ok": true}` 或错误列表。**落盘前必须校验通过**；校验失败按提示修正后重试。
-
 ## 输出要求
 
-1. `cases/<slug>/analysis/case-graph.json`：校验通过的完整图谱（UTF-8，2 空格缩进）。
-2. 对话回复：简明中文摘要——案件概况、当事人关系、每个诉请的时效判定结论、诉讼费合计、争议焦点列表、证据缺口提示。不贴原始 JSON。
-3. 案卷中没有的信息不要推断：当事人不明、金额不确定、证据缺失，如实注明。
+1. 最终回复包含两部分：先完整给出结构化数据（当事人、诉请、关系、事件、证据、争议焦点，以及每个诉请的时效判定与诉讼费数字），再给律师一段简明中文摘要——案件概况、当事人关系、每个诉请的时效判定结论、诉讼费合计、争议焦点列表、证据缺口提示。不贴原始 JSON。
+-2. 文件产物由宿主在收集结构化输出后生成（写 json、渲染 html，参考 `examples/`），你不需要产文件，也不调用渲染脚本。
+-3. 结构化输出（`returns=CaseGraph`）是唯一权威数据：json 与 html 都从它生成，回复中贴出的结构化数据必须与之一致。
+-4. 时效与诉讼费数字必须引用脚本输出，禁止心算；案卷中没有的信息不要推断：当事人不明、金额不确定、证据缺失，如实注明。

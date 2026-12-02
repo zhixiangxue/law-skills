@@ -1,21 +1,21 @@
 """Render a case graph (case-graph.json) to a self-contained interactive graph.
 
-确定性脚本: CaseGraph JSON → 单文件 HTML（内联 SVG + CSS/JS，零外部依赖，离线可开）。
-The LLM never touches HTML — the host collects the typed CaseGraph
-(asend(..., returns=CaseGraph)), persists case-graph.json, then invokes
-this script to produce the lawyer-facing case-graph.html.
+确定性脚本: CaseGraph JSON → 单文件 HTML（AntV G6 图 + 零外部网络依赖，离线可开）。
+The host runs this script right after collecting the typed CaseGraph
+(asend(..., returns=CaseGraph)), so the two file artifacts (json + html)
+are delivered end-to-end — the model never touches HTML.
 
-The view is a static layered diagram (no physics simulation, so it never
-jitters): nodes sit in type columns that read left-to-right — 当事人 →
-事件时间线 → 证据 → 诉请 → 争议焦点 — with events ordered top-to-bottom
-by date, evidence rows aligned to the claim they prove, and issue rows
-aligned to the claims they involve. Edges are bezier/straight paths with
-arrowheads per direction (chain, proves, involves, party/against,
-participate). Interactions: drag nodes (position kept), wheel zoom, pan,
-hover to highlight neighbours, click for a detail panel, verdict filters.
+The view is rendered by AntV G6 (vendored at examples/vendor/g6.min.js and
+inlined per page): a deterministic layered layout with parties | event
+timeline | evidence | claims | issues as left-to-right columns. G6's native endArrow
+follows each edge's final tangent and lands exactly on the target node
+border; polyline routing never crosses node boxes. Interactions: drag
+nodes / pan / wheel zoom, hover to highlight neighbours, click for a
+detail panel, verdict filters, double-click to re-layout.
 
 Validation: the graph is re-checked against schema.py (the same Pydantic
-model the host used) — render never draws a broken graph.
+model the host's structured output used) — render never draws a broken
+graph.
 
 Input (stdin JSON), either:
   {"graph_path": "/abs/.../case-graph.json", "output_path": "/abs/.../case-graph.html"}
@@ -30,7 +30,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
-# scripts/ holds the sibling calc scripts; the skill root holds schema.py.
+# examples/ holds this script and the sibling publish script (host-side
+# render pipeline); the skill root holds schema.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -56,10 +57,10 @@ def _esc(s) -> str:
     return str(s if s is not None else "")
 
 
-# ── Graph model (nodes + edges for the SVG view) ──
+# ── Graph model (nodes + edges for the G6 view) ──
 
 def _graph_model(graph: dict) -> dict:
-    """Flatten the case graph into nodes/edges for the SVG view.
+    """Flatten the case graph into nodes/edges for the G6 view.
 
     Every cross-reference the panel needs (a claim's evidence, a party's
     events, an issue's claims...) is pre-computed here so the JS stays a
@@ -218,8 +219,9 @@ header { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8
 .filters button.on { border-color: #888; background: var(--text); color: var(--bg); }
 .main { flex: 1; display: flex; min-height: 0; }
 #canvas { flex: 1; position: relative; overflow: hidden; }
-#canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
-#canvas svg:active { cursor: grabbing; }
+#graph { position: absolute; inset: 0; }
+#graph canvas { display: block; cursor: grab; }
+#graph canvas:active { cursor: grabbing; }
 .hint { position: absolute; right: 12px; bottom: 10px; text-align: right;
   color: var(--text2); font-size: 10.5px; font-family: var(--mono); pointer-events: none; opacity: .85; }
 #panel { flex: none; width: 340px; border-left: 1px solid var(--line); background: var(--panel);
@@ -259,41 +261,6 @@ header { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8
 .badge.v-warn { background: var(--warnbg); color: var(--warn); }
 .badge.v-none { background: var(--bg); color: var(--text2); }
 .mono { font-family: var(--mono); font-size: 11px; color: var(--text2); }
-.node rect { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
-.node { cursor: pointer; }
-.node.k-party rect { stroke-width: 2; }
-.node.role-plaintiff rect { stroke: #2f81f7; }
-.node.role-defendant rect { stroke: #e0554a; }
-.node.role-third rect { stroke: var(--warn); }
-.node.k-event rect { rx: 8; }
-.node.k-evidence rect { fill: var(--bg); stroke-dasharray: 3 2; }
-.node.k-issue rect { fill: var(--warnbg); stroke: var(--warn); stroke-dasharray: 4 3; }
-.node.v-ok rect { stroke: var(--ok); }
-.node.v-bad rect { stroke: var(--bad); }
-.node.v-warn rect { stroke: var(--warn); }
-.node.sel rect { stroke-width: 3; }
-.node text { fill: var(--text); font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
-.node .t-name { font-size: 13px; font-weight: 600; }
-.node .t-sub { font-size: 9.5px; fill: var(--text2); }
-.node .t-date { font-size: 9px; fill: var(--text2); font-family: var(--mono); }
-.node .t-main { font-size: 12px; }
-.node .t-amount { font-size: 11.5px; font-weight: 600; }
-.node .t-amount.v-ok { fill: var(--ok); }
-.node .t-amount.v-bad { fill: var(--bad); }
-.node .t-amount.v-warn { fill: var(--warn); }
-/* Edge lines: thin; the wide invisible hit path (inline-styled) sits on top
-   for easy clicking. Keep kind overrides off the .hit selector. */
-.edge path { fill: none; stroke: var(--line); stroke-width: 1.2; }
-.edge .hit { pointer-events: stroke; }
-.edge.e-chain path { stroke: var(--text2); stroke-width: 1.5; }
-.edge.e-proves path { stroke: var(--ok); opacity: .8; }
-.edge.e-involves path { stroke: var(--warn); opacity: .9; }
-.edge.e-party path { stroke: #2f81f7; stroke-width: 1.3; }
-.edge.e-against path { stroke: #e0554a; stroke-width: 1.3; stroke-dasharray: 5 3; }
-.edge.e-participate path { opacity: .45; }
-.edge.e-links path { opacity: .6; }
-.edge.e-relation path { stroke: var(--text2); stroke-width: 2; }
-.edge text { font-size: 10px; fill: var(--text2); }
 """
 
 _JS = """
@@ -308,15 +275,9 @@ _JS = """
   var EVIDENCE_FORM_LABELS = { document: "书证", electronic: "电子数据", witness: "证人证言", physical: "物证", audio_video: "视听资料" };
   var INTERRUPTION_LABELS = { suit: "起诉/仲裁", demand: "主张权利", agreement: "同意履行" };
   var EDGE_KIND_LABELS = { relation: "关系", chain: "时间线", participate: "参与", proves: "证明", involves: "涉及", party: "请求", against: "相对", links: "关联" };
-  // Arrowhead per directed edge kind (markers are static defs in the page).
-  var EDGE_MARKER = { chain: "arr-dark", proves: "arr-ok", involves: "arr-warn", party: "arr-blue", against: "arr-red", participate: "arr-dark", links: "arr-dark" };
-  var NS = "http://www.w3.org/2000/svg";
+  // G6 canvas colors are fixed light-theme (the page chrome still adapts).
+  var C = { ok: "#1a7f37", bad: "#c62828", warn: "#b26a00", brand: "#2f81f7", dark: "#8a8a8a", text: "#1a1a1a" };
 
-  function svgEl(tag, cls) {
-    var el = document.createElementNS(NS, tag);
-    if (cls) el.setAttribute("class", cls);
-    return el;
-  }
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (m) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m];
@@ -325,187 +286,217 @@ _JS = """
   function money(v) { return v == null ? "—" : "¥" + Number(v).toLocaleString("en-US"); }
   function textW(s, px) { return String(s || "").length * px; }
   function short(s, n) { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; }
+  // G6-native end arrow: follows the edge's final tangent and lands exactly
+  // on the target node's border — no hand-drawn SVG markers.
+  function arrow(fill, w) { return { path: G6.Arrow.triangle(w || 7, (w || 7) * 1.3, 0), fill: fill }; }
 
-  function nodeSize(n) {
-    var w, h;
-    if (n.kind === "party") { w = Math.max(96, textW(short(n.label, 20), 13.5) + 44); h = 46; }
-    else if (n.kind === "event") {
-      w = Math.max(140, textW(short(n.title || n.label, 16), 12) + 32, textW(String(n.date || ""), 8.6) + 32); h = 44;
-    } else if (n.kind === "claim") { w = Math.max(168, textW(short(n.label, 22), 12.5) + 46); h = 46; }
-    else if (n.kind === "evidence") { w = Math.max(88, textW(short(n.label, 14), 12) + 30); h = 30; }
-    else { w = Math.max(150, textW(short(n.title || n.label, 16), 12) + 30); h = 34; }
-    return { w: w, h: h };
-  }
-
-  var svg = document.getElementById("graph");
-  var canvas = document.getElementById("canvas");
-  var viewport = document.getElementById("viewport");
   var panel = document.getElementById("panel");
+  var container = document.getElementById("graph");
 
-  var byId = {};
-  var nodes = G.nodes.map(function (n) {
-    var s = nodeSize(n);
-    var o = { id: n.id, kind: n.kind, data: n, w: s.w, h: s.h, x: 0, y: 0, seedX: 0, seedY: 0, drag: false };
-    byId[n.id] = o;
-    return o;
-  });
-  var edges = G.edges.filter(function (e) { return byId[e.source] && byId[e.target]; }).map(function (e) {
-    return { id: e.source + ">" + e.target + "#" + e.kind, kind: e.kind, data: e, source: byId[e.source], target: byId[e.target] };
-  });
-
-  // ── deterministic layered layout (static; no simulation) ──
-  var eventsN = nodes.filter(function (n) { return n.kind === "event"; });
-  var claimsN = nodes.filter(function (n) { return n.kind === "claim"; });
-  var evdsN = nodes.filter(function (n) { return n.kind === "evidence"; });
-  var issuesN = nodes.filter(function (n) { return n.kind === "issue"; });
-  var partiesN = nodes.filter(function (n) { return n.kind === "party"; });
-  var CX = 560, W = 1250;
-  var H = Math.max(820, 90 + eventsN.length * 112 + 120);
-
-  partiesN.forEach(function (n) {
-    if (n.data.role === "plaintiff") { n.seedX = 140; n.seedY = H * 0.42; }
-    else if (n.data.role === "defendant") { n.seedX = W - 90; n.seedY = H * 0.42; }
-    else { n.seedX = W - 90; n.seedY = H * 0.42 + 180; }
-  });
-  eventsN.forEach(function (n, i) { n.seedX = CX; n.seedY = 80 + i * 112; });
-  claimsN.forEach(function (n, i) { n.seedX = CX + 250; n.seedY = 90 + i * 132; });
-  // Evidence rows align to the claim(s) they prove; issues to the claims
-  // they involve, so related rows sit on the same horizontal band.
-  var claimSeedY = {};
-  claimsN.forEach(function (n) { claimSeedY[n.id] = n.seedY; });
-  var band = {};
-  evdsN.forEach(function (n, i) {
-    var ys = (n.data.proves || []).map(function (id) { return claimSeedY[id]; }).filter(function (v) { return v != null; });
-    var base = ys.length ? ys.reduce(function (a, b) { return a + b; }, 0) / ys.length : 70 + i * 58;
-    var key = Math.round(base / 30);
-    var off = (band[key] || 0) * 32;
-    band[key] = (band[key] || 0) + 1;
-    n.seedX = CX - 210;
-    n.seedY = base + off - 16;
-  });
-  issuesN.forEach(function (n, i) {
-    var ys = (n.data.claims || []).map(function (id) { return claimSeedY[id]; }).filter(function (v) { return v != null; });
-    n.seedX = CX + 470;
-    n.seedY = ys.length ? ys.reduce(function (a, b) { return a + b; }, 0) / ys.length : 100 + i * 132;
-  });
-  nodes.forEach(function (n) { n.x = n.seedX; n.y = n.seedY; });
-
-  // ── build SVG ──
-  function txt(g, x, y, s, cls) {
-    var t = svgEl("text", cls || "");
-    t.setAttribute("x", x); t.setAttribute("y", y);
-    t.setAttribute("text-anchor", "middle");
-    t.textContent = s; g.appendChild(t); return t;
-  }
-  // Edge paths: straight for the vertical event chain, horizontal bezier
-  // for cross-column links so lines sweep around nodes instead of through.
-  function edgePath(e) {
-    var a = e.source, b = e.target;
-    var dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
-    var ux = dx / d, uy = dy / d;
-    var ha = a.w / 2 * Math.abs(ux) + a.h / 2 * Math.abs(uy);
-    var hb = b.w / 2 * Math.abs(ux) + b.h / 2 * Math.abs(uy);
-    var sx = a.x + ux * (ha + 3), sy = a.y + uy * (ha + 3);
-    var ex = b.x - ux * (hb + 5), ey = b.y - uy * (hb + 5);
-    if (Math.abs(dx) < 42) return "M" + sx + "," + sy + " L" + ex + "," + ey;
-    var cx = sx + (ex - sx) * 0.5;
-    return "M" + sx + "," + sy + " C" + cx + "," + sy + " " + cx + "," + ey + " " + ex + "," + ey;
-  }
-
-  edges.forEach(function (e) {
-    var g = svgEl("g", "edge e-" + e.kind);
-    var line = svgEl("path");
-    var hit = svgEl("path", "hit");
-    // Inline styles so kind-specific CSS (e-chain etc.) can never leak onto
-    // the wide invisible hit path.
-    hit.setAttribute("stroke", "transparent");
-    hit.setAttribute("stroke-width", "14");
-    hit.setAttribute("fill", "none");
-    if (EDGE_MARKER[e.kind]) line.setAttribute("marker-end", "url(#" + EDGE_MARKER[e.kind] + ")");
-    g.appendChild(line); g.appendChild(hit);
-    if (e.kind === "relation" && e.data.label) {
-      var t = svgEl("text", "e-label");
-      t.textContent = e.data.label; g.appendChild(t);
-      e.label = t;
-    }
-    hit.addEventListener("pointerdown", function (ev) { ev.stopPropagation(); selectEdge(e); });
-    viewport.appendChild(g);
-    e.el = g; e.line = line; e.hit = hit;
-  });
-
-  nodes.forEach(function (n) {
-    var g = svgEl("g");
-    var cls = "node k-" + n.kind;
-    if (n.kind === "party" && n.data.role) cls += " role-" + n.data.role;
-    if (n.kind === "claim" && n.data.verdict) cls += " v-" + (VERDICT_CLASS[n.data.verdict] || "none");
-    g.setAttribute("class", cls);
-    var rect = svgEl("rect");
-    rect.setAttribute("x", -n.w / 2); rect.setAttribute("y", -n.h / 2);
-    rect.setAttribute("width", n.w); rect.setAttribute("height", n.h);
-    rect.setAttribute("rx", 10); rect.setAttribute("ry", 10);
-    g.appendChild(rect);
-    if (n.kind === "party") {
-      txt(g, 0, -4, short(n.data.label, 20), "t-name");
-      txt(g, 0, 13, ROLE_LABELS[n.data.role] || "", "t-sub");
-    } else if (n.kind === "event") {
-      txt(g, 0, -12, n.data.date || "", "t-date");
-      txt(g, 0, 8, short(n.data.title || n.data.label, 16), "t-main");
-    } else if (n.kind === "claim") {
-      txt(g, 0, -8, short(n.data.label, 22), "t-main");
-      txt(g, 0, 12, money(n.data.amount), "t-amount v-" + (VERDICT_CLASS[n.data.verdict] || "none"));
-    } else if (n.kind === "evidence") {
-      txt(g, 0, 5, short(n.data.label, 14), "t-main");
-    } else {
-      txt(g, 0, 5, short(n.data.title || n.data.label, 16), "t-main");
-    }
-    g.addEventListener("pointerdown", function (ev) { ev.stopPropagation(); onNodeDown(n, ev); });
-    g.addEventListener("pointermove", function (ev) { if (dragNode === n) { var p = graphPos(ev); n.x = p.x; n.y = p.y; render(); } });
-    g.addEventListener("pointerup", function () { if (dragNode === n) dragNode = null; });
-    g.addEventListener("mouseenter", function () { if (!dragNode) setHi(neigh(n), false); });
-    g.addEventListener("mouseleave", function () { if (!dragNode && hi && !hi.sticky && hi.center === n.id) setHi(null); });
-    viewport.appendChild(g);
-    n.el = g;
-  });
-
-  // ── selection + highlight state ──
-  var hi = null, dragNode = null, sel = null;
-  var state = { filter: null };
-
-  function neigh(n) {
-    var ns = new Set([n.id]), es = new Set();
-    edges.forEach(function (e) {
-      if (e.source === n || e.target === n) { es.add(e.id); ns.add(e.source.id); ns.add(e.target.id); }
+  // ── deterministic layered layout (upstream requirement 1.1, adapted to
+  //    flat node fields) ──
+  // Columns: parties (left, stacked) | event timeline | evidence | claims
+  // | issues. All cross-links are short horizontal hops; only party/against
+  // edges span several columns and they route through top/bottom corridors.
+  var LAY = { H: 0, pos: {}, size: {}, claimIndex: {} };
+  function layoutLayered(nodes) {
+    var eventsN = nodes.filter(function (n) { return n.kind === "event"; });
+    var claimsN = nodes.filter(function (n) { return n.kind === "claim"; });
+    var evdsN = nodes.filter(function (n) { return n.kind === "evidence"; });
+    var issuesN = nodes.filter(function (n) { return n.kind === "issue"; });
+    var partiesN = nodes.filter(function (n) { return n.kind === "party"; });
+    var CX = 480;
+    var H = Math.max(690, 90 + eventsN.length * 96 + 100);
+    LAY.H = H;
+    var seed = {};
+    partiesN.forEach(function (n) {
+      seed[n.id] = [140, n.role === "plaintiff" ? H * 0.42 : (n.role === "defendant" ? H * 0.75 : H * 0.9)];
     });
-    return { center: n.id, nodes: ns, edges: es };
-  }
-  function neighEdge(e) {
-    return { center: e.id, nodes: new Set([e.source.id, e.target.id]), edges: new Set([e.id]) };
-  }
-  function setHi(h, sticky) { hi = h; if (hi) hi.sticky = !!sticky; recompute(); }
-
-  function nodeOpacity(n) {
-    if (state.filter) {
-      var ok = n.kind === "claim" && state.filter.has(n.id);
-      if (!ok) {
-        for (var i = 0; i < edges.length; i++) {
-          var e = edges[i];
-          var o = e.source === n ? e.target : (e.target === n ? e.source : null);
-          if (o && o.kind === "claim" && state.filter.has(o.id)) { ok = true; break; }
+    eventsN.forEach(function (n, i) { seed[n.id] = [CX, 80 + i * 96]; });
+    claimsN.forEach(function (n, i) { seed[n.id] = [900, 90 + i * 96]; });
+    var claimSeedY = {};
+    claimsN.forEach(function (n) { claimSeedY[n.id] = seed[n.id][1]; });
+    function baseY(n, key) {
+      var ys = (n[key] || []).map(function (id) { return claimSeedY[id]; }).filter(function (v) { return v != null; });
+      return ys.length ? ys.reduce(function (a, b) { return a + b; }, 0) / ys.length : 70;
+    }
+    // Greedy stacking: nearest free slot to the target band, so nodes never
+    // overlap even when several rows target the same claim.
+    function stack(arr, step, x, key) {
+      arr.sort(function (a, b) { return baseY(a, key) - baseY(b, key); });
+      var taken = [];
+      arr.forEach(function (n) {
+        var y = baseY(n, key);
+        for (var k = 0; k < 80; k++) {
+          var clash = false;
+          for (var j = 0; j < taken.length; j++) { if (Math.abs(taken[j] - y) < step) { clash = true; break; } }
+          if (!clash) break;
+          y += step;
         }
-      }
-      if (!ok) return 0.07;
+        taken.push(y);
+        seed[n.id] = [x, y];
+      });
     }
-    if (hi && !hi.nodes.has(n.id)) return 0.13;
-    return 1;
+    stack(evdsN, 34, 690, "proves");
+    stack(issuesN, 46, 1150, "claims");
+    nodes.forEach(function (n) { LAY.pos[n.id] = seed[n.id]; });
+    claimsN.forEach(function (n, i) { LAY.claimIndex[n.id] = i; });
   }
-  function recompute() {
-    nodes.forEach(function (n) { n.el.style.opacity = nodeOpacity(n); });
-    edges.forEach(function (e) {
-      var op = Math.min(nodeOpacity(e.source), nodeOpacity(e.target));
-      if (hi && hi.edges.has(e.id)) op = Math.max(op, 0.85);
-      e.el.style.opacity = op;
+  // END layoutLayered
+
+  // ── visual models (G6 rect nodes + line/polyline edges) ──
+  // No custom edge types: corridor and curve routes are computed here as
+  // explicit controlPoints on built-in polyline/quadratic edges, so the
+  // whole render path stays on G6's own battle-tested code.
+  function nodeModel(n) {
+    var m = { id: n.id, kind: n.kind, data: n };
+    m.x = LAY.pos[n.id][0];
+    m.y = LAY.pos[n.id][1];
+    if (n.kind === "party") {
+      m.size = [Math.max(96, textW(short(n.label, 20), 13.5) + 44), 46];
+      // n is the flat graph-model node — role/verdict/amount sit on it
+      // directly (only the G6 item model wraps them under .data).
+      m.style = { stroke: n.role === "plaintiff" ? C.brand : (n.role === "defendant" ? C.bad : C.warn), lineWidth: 2, radius: 10 };
+      m.label = short(n.label, 20) + "\\n" + (ROLE_LABELS[n.role] || "");
+      m.labelCfg = { position: "center", style: { fontSize: 13, fontWeight: 600, fill: C.text } };
+    } else if (n.kind === "event") {
+      m.size = [Math.max(140, textW(short(n.title || n.label, 16), 12) + 32, textW(String(n.date || ""), 8.6) + 32), 44];
+      m.style = { stroke: "#c8c8c0", lineWidth: 1.5, radius: 8 };
+      m.label = (n.date || "") + "\\n" + short(n.title || n.label, 16);
+      m.labelCfg = { position: "center", style: { fontSize: 12, fill: C.text, lineHeight: 15 } };
+    } else if (n.kind === "claim") {
+      m.size = [Math.max(168, textW(short(n.label, 14), 12.5) + 46), 46];
+      m.style = { stroke: C[VERDICT_CLASS[n.verdict] || "ok"], lineWidth: 2, radius: 10 };
+      m.label = short(n.label, 14) + "\\n" + money(n.amount);
+      m.labelCfg = { position: "center", style: { fontSize: 12, fill: C.text } };
+    } else if (n.kind === "evidence") {
+      m.size = [Math.max(88, textW(short(n.label, 14), 12) + 30), 30];
+      m.style = { stroke: "#9a9a92", lineWidth: 1.5, lineDash: [3, 2], radius: 6 };
+      m.label = short(n.label, 14);
+      m.labelCfg = { position: "center", style: { fontSize: 12, fill: C.text } };
+    } else if (n.kind === "issue") {
+      m.size = [Math.max(150, textW(short(n.title || n.label, 16), 12) + 30), 34];
+      m.style = { stroke: C.warn, lineWidth: 1.5, lineDash: [4, 3], fill: "#fff4e5", radius: 8 };
+      m.label = short(n.title || n.label, 16);
+      m.labelCfg = { position: "center", style: { fontSize: 12, fill: C.text } };
+    }
+    LAY.size[n.id] = m.size;
+    return m;
+  }
+  function edgeModel(e) {
+    var m = { source: e.source, target: e.target, kind: e.kind, data: e };
+    var st = { lineWidth: 1.2 };
+    if (e.kind === "chain") {
+      // Vertical timeline connector: bottom of one event to the top of
+      // the next (events are stacked in a single column). Rect anchors:
+      // 0=left, 1=right, 2=bottom, 3=top.
+      m.type = "line";
+      m.sourceAnchor = 2;
+      m.targetAnchor = 3;
+      st.stroke = C.dark;
+      st.lineWidth = 1.5;
+      st.endArrow = arrow(C.dark, 6);
+    } else if (e.kind === "relation") {
+      // Quadratic curve beside the party column — parties are stacked
+      // vertically; one explicit control point bends the line left of the
+      // column. G6 recomputes the live endpoints on every redraw.
+      var rs = LAY.pos[e.source];
+      var rt = LAY.pos[e.target];
+      m.type = "quadratic";
+      m.controlPoints = [{ x: (rs[0] + rt[0]) / 2 - 40, y: (rs[1] + rt[1]) / 2 }];
+      st.stroke = "#e8710a";
+      st.lineWidth = 1.6;
+      if (e.label) m.label = e.label;
+    } else if (e.kind === "proves") {
+      st.stroke = C.ok; st.opacity = 0.8; st.endArrow = arrow(C.ok, 7);
+    } else if (e.kind === "involves") {
+      st.stroke = C.warn; st.opacity = 0.9; st.endArrow = arrow(C.warn, 7);
+    } else if (e.kind === "party" || e.kind === "against") {
+      // Corridor route (upstream requirement 1.2) as explicit polyline
+      // control points: party edges ride the top corridor, against edges
+      // the bottom one, staggered by claim index. Endpoints stay live —
+      // G6 re-anchors them to the node borders on every redraw.
+      var ps = LAY.pos[e.source];
+      var pt = LAY.pos[e.target];
+      var ci = LAY.claimIndex[e.source] || 0;
+      var sx = ps[0] - LAY.size[e.source][0] / 2 - ci * 3;
+      var ex = pt[0] + LAY.size[e.target][0] / 2;
+      var corr = e.kind === "party" ? 10 - ci * 5 : LAY.H + 34 + ci * 5;
+      m.type = "polyline";
+      m.controlPoints = [{ x: sx, y: ps[1] }, { x: sx, y: corr }, { x: ex, y: corr }];
+      if (e.kind === "party") {
+        st.stroke = C.brand; st.endArrow = arrow(C.brand, 7);
+      } else {
+        st.stroke = C.bad; st.lineDash = [5, 3]; st.endArrow = arrow(C.bad, 7);
+      }
+    } else if (e.kind === "participate") {
+      st.stroke = C.dark; st.opacity = 0.45; st.endArrow = arrow(C.dark, 6);
+    } else if (e.kind === "links") {
+      st.stroke = C.dark; st.opacity = 0.6; st.endArrow = arrow(C.dark, 6);
+    } else {
+      st.stroke = C.dark; st.lineWidth = 2;
+    }
+    m.style = st;
+    return m;
+  }
+
+  // ── graph init ──
+  var graph = new G6.Graph({
+    container: "graph",
+    width: container.clientWidth,
+    height: container.clientHeight,
+    fitView: true,
+    fitViewPadding: 36,
+    // Positions come from layoutLayered (x/y on each node); the "preset"
+    // layout keeps them untouched. Polyline routing never crosses boxes.
+    layout: { type: "preset" },
+    modes: { default: ["drag-canvas", "zoom-canvas", "drag-node"] },
+    defaultNode: { type: "rect", labelCfg: { position: "center", style: { fill: C.text, fontFamily: '-apple-system, "PingFang SC", "Microsoft YaHei", sans-serif' } } },
+    // Straight lines: columns sit in empty bands, so every edge is its own
+    // distinct line. (Orthogonal polyline routing makes same-source edges
+    // share segments and collapse into one visual bundle.)
+    defaultEdge: { type: "line" },
+    nodeStateStyles: { dim: { opacity: 0.1 }, hov: { opacity: 0.15 } },
+    edgeStateStyles: { dim: { opacity: 0.1 }, hov: { opacity: 0.15 } }
+  });
+  layoutLayered(G.nodes);
+  graph.data({
+    nodes: G.nodes.map(nodeModel),
+    edges: G.edges.map(edgeModel)
+  });
+  // Expose the graph for console debugging; never let a render hiccup
+  // kill the handlers below.
+  window.__g = graph;
+  try {
+    graph.render();
+  } catch (err) {
+    console.error("render failed:", err);
+  }
+
+  // ── hover highlight + sticky selection ──
+  var hi = null;
+  function neighSets(id) {
+    var ns = new Set([id]), es = new Set();
+    graph.getEdges().forEach(function (e) {
+      var s = e.getSource().getModel().id, t = e.getTarget().getModel().id;
+      if (s === id || t === id) { es.add(e); ns.add(s); ns.add(t); }
     });
+    return { nodes: ns, edges: es };
   }
+  function clearHov() {
+    graph.getNodes().forEach(function (it) { it.clearStates("hov"); });
+    graph.getEdges().forEach(function (e) { e.clearStates("hov"); });
+  }
+  function applyHi(s) {
+    clearHov();
+    graph.getNodes().forEach(function (it) { it.setState("hov", !s.nodes.has(it.getModel().id)); });
+    graph.getEdges().forEach(function (e) { e.setState("hov", !s.edges.has(e)); });
+  }
+  function setSticky(s) { hi = s; applyHi(s); }
+  function clearHi() { hi = null; clearHov(); }
+
+  graph.on("node:mouseenter", function (ev) { if (!hi) applyHi(neighSets(ev.item.getModel().id)); });
+  graph.on("node:mouseleave", function () { if (!hi) clearHov(); });
 
   // ── detail panel ──
   function chips(ids) {
@@ -513,14 +504,17 @@ _JS = """
     return ids.map(function (id) { return '<span class="chip" data-ref="' + esc(id) + '">' + esc(id) + '</span>'; }).join(" ");
   }
   function sec(t, inner) { return "<h5>" + esc(t) + '</h5><div class="chips">' + inner + "</div>"; }
-  function nameOf(id) { return byId[id] ? byId[id].data.label : id; }
+  function nameOf(id) {
+    var it = graph.findById(id);
+    return it ? it.getModel().data.label : id;
+  }
   function showPanel(html) { panel.innerHTML = html; panel.scrollTop = 0; }
   function hidePanel() { panel.innerHTML = ""; }
 
-  function panelNodeHTML(n) {
-    var d = n.data, k = n.kind;
+  function panelNodeHTML(m) {
+    var d = m.data, k = m.kind;
     var head = '<div class="p-head"><span class="p-tag k-' + k + '">' + esc(KIND_LABELS[k]) + "</span>" +
-      '<span class="p-id">' + esc(n.id) + '</span><button class="p-close">×</button></div>';
+      '<span class="p-id">' + esc(m.id) + '</span><button class="p-close">×</button></div>';
     var body = "";
     if (k === "party") {
       body = "<h4>" + esc(d.label) + "</h4><dl>" +
@@ -564,45 +558,63 @@ _JS = """
     return head + '<div class="p-body">' + body + "</div>";
   }
   function panelEdgeHTML(e) {
-    var d = e.data;
-    var kindLab = EDGE_KIND_LABELS[e.kind] || e.kind;
+    var m = e.getModel(), d = m.data;
+    var kindLab = EDGE_KIND_LABELS[m.kind] || m.kind;
     var head = '<div class="p-head"><span class="p-tag k-edge">' + esc(kindLab) + "</span>" +
       '<button class="p-close">×</button></div>';
-    var body = "<h4>" + esc(e.source.data.label) + " → " + esc(e.target.data.label) + "</h4><dl>" +
-      (d.label && e.kind === "relation" ? "<dt>类型</dt><dd>" + esc(d.label) + "</dd>" : "") +
+    var body = "<h4>" + esc(nameOf(d.source)) + " → " + esc(nameOf(d.target)) + "</h4><dl>" +
+      (d.label && m.kind === "relation" ? "<dt>类型</dt><dd>" + esc(d.label) + "</dd>" : "") +
       (d.description ? "<dt>说明</dt><dd>" + esc(d.description) + "</dd>" : "") +
       (d.start ? "<dt>期间</dt><dd>" + esc(d.start) + " 至 " + esc(d.end || "今") + "</dd>" : "") +
       "</dl>";
     return head + '<div class="p-body">' + body + "</div>";
   }
-  function clearSel() { sel = null; hidePanel(); setHi(null); nodes.forEach(function (x) { x.el.classList.remove("sel"); }); }
-  function selectNode(n) {
-    sel = n;
-    nodes.forEach(function (x) { x.el.classList.toggle("sel", x === n); });
-    showPanel(panelNodeHTML(n));
-    setHi(neigh(n), true);
+  function selectNode(item) {
+    showPanel(panelNodeHTML(item.getModel()));
+    setSticky(neighSets(item.getModel().id));
   }
-  function selectEdge(e) {
-    sel = e;
-    nodes.forEach(function (x) { x.el.classList.remove("sel"); });
-    showPanel(panelEdgeHTML(e));
-    setHi(neighEdge(e), true);
+  function selectEdge(item) {
+    showPanel(panelEdgeHTML(item));
+    clearHi();
   }
-  function onNodeDown(n, ev) {
-    try { n.el.setPointerCapture(ev.pointerId); } catch (err) {}
-    dragNode = n; n.drag = true;
-    selectNode(n);
-  }
+  function clearSel() { hidePanel(); clearHi(); }
+  graph.on("node:click", function (ev) { selectNode(ev.item); });
+  graph.on("edge:click", function (ev) { selectEdge(ev.item); });
+  graph.on("canvas:click", function () { clearSel(); });
 
   panel.addEventListener("click", function (ev) {
     if (ev.target.classList.contains("p-close")) { clearSel(); return; }
     if (ev.target.classList.contains("chip")) {
-      var n = byId[ev.target.getAttribute("data-ref")];
-      if (n) selectNode(n);
+      var it = graph.findById(ev.target.getAttribute("data-ref"));
+      if (it) selectNode(it);
     }
   });
 
-  // ── filters ──
+  // ── verdict filters ──
+  var state = { filter: null };
+  function applyFilter() {
+    var dimSet = new Set();
+    if (state.filter) {
+      graph.getNodes().forEach(function (it) {
+        var m = it.getModel();
+        var ok = m.kind === "claim" && state.filter.has(m.id);
+        if (!ok) {
+          var es = it.getEdges();
+          for (var i = 0; i < es.length; i++) {
+            var o = es[i].getSource() === it ? es[i].getTarget() : es[i].getSource();
+            var om = o.getModel();
+            if (om.kind === "claim" && state.filter.has(om.id)) { ok = true; break; }
+          }
+        }
+        if (!ok) dimSet.add(m.id);
+      });
+    }
+    graph.getNodes().forEach(function (it) { it.setState("dim", dimSet.has(it.getModel().id)); });
+    graph.getEdges().forEach(function (e) {
+      var s = e.getSource().getModel().id, t = e.getTarget().getModel().id;
+      e.setState("dim", dimSet.has(s) || dimSet.has(t));
+    });
+  }
   document.querySelectorAll(".filters button").forEach(function (b) {
     b.addEventListener("click", function () {
       document.querySelectorAll(".filters button").forEach(function (x) { x.classList.remove("on"); });
@@ -612,82 +624,25 @@ _JS = """
       else {
         var verdict = { ok: "in-time", bad: "expired", warn: "borderline" }[v];
         state.filter = new Set();
-        nodes.forEach(function (n) { if (n.kind === "claim" && n.data.verdict === verdict) state.filter.add(n.id); });
+        graph.getNodes().forEach(function (it) {
+          var m = it.getModel();
+          if (m.kind === "claim" && m.data.verdict === verdict) state.filter.add(m.id);
+        });
       }
-      recompute();
+      applyFilter();
     });
   });
 
-  // ── zoom / pan ──
-  var zoom = 1, panX = 0, panY = 0, panning = null;
-  function applyTransform() { viewport.setAttribute("transform", "translate(" + panX + "," + panY + ") scale(" + zoom + ")"); }
-  function graphPos(ev) {
-    var r = svg.getBoundingClientRect();
-    return { x: (ev.clientX - r.left - panX) / zoom, y: (ev.clientY - r.top - panY) / zoom };
-  }
-  canvas.addEventListener("wheel", function (ev) {
-    ev.preventDefault();
-    var r = svg.getBoundingClientRect();
-    var cx0 = ev.clientX - r.left, cy0 = ev.clientY - r.top;
-    var f = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
-    var z2 = Math.min(2.5, Math.max(0.3, zoom * f));
-    panX = cx0 - (cx0 - panX) * (z2 / zoom);
-    panY = cy0 - (cy0 - panY) * (z2 / zoom);
-    zoom = z2;
-    applyTransform();
-  }, { passive: false });
-  svg.addEventListener("pointerdown", function (ev) {
-    if (ev.target === svg || ev.target === viewport) {
-      panning = { x: ev.clientX, y: ev.clientY, px: panX, py: panY };
-      try { svg.setPointerCapture(ev.pointerId); } catch (err) {}
-    }
+  // ── viewport ──
+  window.addEventListener("resize", function () {
+    graph.changeSize(container.clientWidth, container.clientHeight);
+    graph.fitView(36);
   });
-  svg.addEventListener("pointermove", function (ev) {
-    if (panning) { panX = panning.px + (ev.clientX - panning.x); panY = panning.py + (ev.clientY - panning.y); applyTransform(); }
+  // Double-click re-fits the viewport (positions are static).
+  container.addEventListener("dblclick", function () {
+    clearSel();
+    graph.fitView(36);
   });
-  svg.addEventListener("pointerup", function () { panning = null; });
-  svg.addEventListener("dblclick", function (ev) {
-    if (ev.target === svg || ev.target === viewport) {
-      clearSel();
-      nodes.forEach(function (n) { n.x = n.seedX; n.y = n.seedY; });
-      render(); fit();
-    }
-  });
-
-  // ── render ──
-  function render() {
-    edges.forEach(function (e) {
-      var d = edgePath(e);
-      e.line.setAttribute("d", d);
-      e.hit.setAttribute("d", d);
-      if (e.label) {
-        e.label.setAttribute("x", (e.source.x + e.target.x) / 2);
-        e.label.setAttribute("y", (e.source.y + e.target.y) / 2 - 6);
-      }
-    });
-    nodes.forEach(function (n) {
-      n.el.setAttribute("transform", "translate(" + (n.x - n.w / 2) + "," + (n.y - n.h / 2) + ")");
-    });
-  }
-  function fit() {
-    var minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
-    nodes.forEach(function (n) {
-      minX = Math.min(minX, n.x - n.w / 2); maxX = Math.max(maxX, n.x + n.w / 2);
-      minY = Math.min(minY, n.y - n.h / 2); maxY = Math.max(maxY, n.y + n.h / 2);
-    });
-    var pad = 48;
-    var r = canvas.getBoundingClientRect();
-    var bw = maxX - minX + pad * 2, bh = maxY - minY + pad * 2;
-    var z = Math.min(r.width / bw, r.height / bh);
-    zoom = Math.max(0.3, Math.min(z, 1.05));
-    panX = r.width / 2 - (minX + (maxX - minX) / 2) * zoom;
-    panY = r.height / 2 - (minY + (maxY - minY) / 2) * zoom;
-    applyTransform();
-  }
-  window.addEventListener("resize", function () { if (!panning) fit(); });
-
-  render();
-  fit();
 })();
 """
 
@@ -724,42 +679,28 @@ _PAGE = """<!DOCTYPE html>
 </header>
 <div class="main">
   <div id="canvas">
-    <svg id="graph" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="#8a8a8a"></path>
-        </marker>
-        <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"></path>
-        </marker>
-        <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="#b26a00"></path>
-        </marker>
-        <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="#2f81f7"></path>
-        </marker>
-        <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-          <path d="M0,0 L10,5 L0,10 z" fill="#e0554a"></path>
-        </marker>
-      </defs>
-      <g id="viewport"></g>
-    </svg>
-    <div class="hint">滚轮缩放 · 拖拽节点 · 点击查看详情 · 双击空白复位<br>{footer}</div>
+    <div id="graph"></div>
+    <div class="hint">滚轮缩放 · 拖拽节点/画布 · 点击查看详情 · 双击复位布局<br>{footer}</div>
   </div>
   <aside id="panel"></aside>
 </div>
 <script type="application/json" id="graph-data">{graph_json}</script>
+<script>{vendor}</script>
 <script>{js}</script>
 </body>
 </html>
 """
+
+_VENDOR_PATH = Path(__file__).resolve().parent / "vendor" / "g6.min.js"
 
 
 def render_html(graph: dict) -> str:
     """case graph dict → self-contained interactive HTML.
 
     The dict is re-validated against schema.py — render never draws a
-    broken graph (bad references, bad enums, missing nodes).
+    broken graph (bad references, bad enums, missing nodes). G6 is
+    vendored (examples/vendor/g6.min.js) and inlined so the page stays a
+    single offline-capable file.
     """
     typed = CaseGraph.model_validate(graph)
     graph = typed.model_dump(by_alias=True, mode="json")
@@ -775,12 +716,15 @@ def render_html(graph: dict) -> str:
     model = _graph_model(graph)
     graph_json = json.dumps(model, ensure_ascii=False).replace("<", "\\u003c")
 
+    vendor = _VENDOR_PATH.read_text(encoding="utf-8")
+
     return _PAGE.format(
         title=_esc(case),
         sub=_esc(sub),
         footer=_esc(footer),
         css=_CSS,
         js=_JS,
+        vendor=vendor,
         graph_json=graph_json,
     )
 

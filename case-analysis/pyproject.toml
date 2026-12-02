@@ -8,14 +8,23 @@ dependencies = []
 [dependency-groups]
 dev = [
     "chakpy",
+    "fylepy",
+    # Pin PyMuPDF to 1.x: 2.x pulls in onnxruntime, which has no wheel
+    # for Intel macOS (macosx_12_0_x86_64).
+    "pymupdf<2",
+    # Pin pypdfium2 to 4.x: 5.x wheels require macOS 13+, this machine
+    # runs macOS 12.
+    "pypdfium2<5",
     "pytest",
     "pytest-asyncio",
     "pyyaml",
 ]
 
 [tool.uv.sources]
-# chak-ai lives next to the law-skills repo (same layout as mortgage-skills).
+# chak-ai and fyle live next to the law-skills repo (same layout as
+# mortgage-skills).
 chakpy = { path = "../../chak-ai", editable = true }
+fylepy = { path = "../../fyle", editable = true }
 
 [tool.uv]
 package = false

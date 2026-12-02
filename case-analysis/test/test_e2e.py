@@ -1,26 +1,39 @@
-"""case-analysis e2e test — drives a chak Conversation through the skill.
+"""case-analysis e2e test — runs the skill through the host reference wrapper.
 
 Needs a configured LLM. The key is read from the app's runtime settings
 (~LawWork/settings/settings.yaml, `llm:` section), exactly like the app
 resolves providers. When no model is configured the test skips — the
 deterministic test_scripts.py suite stays the CI gate.
 
+The assembly mirrors production: the host side of the contract is
+examples/host_example.py — it drives a chak Conversation with ClaudeSkill
++ PyRunner, FileSystem lists the case directory, a thin fyle wrapper
+turns any file format into Markdown. The host collects the typed CaseGraph
+via chak structured output (asend(..., returns=CaseGraph)) and renders
+after collection via the skill's publish_graph.py tool — the model never
+writes raw JSON and never touches rendering.
+
 From this skill dir (skill venv from `uv sync`):
     .venv/bin/python -m pytest test/test_e2e.py -v --asyncio-mode=auto
 """
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 import yaml
 
-import chak
-from chak.tools.skills import ClaudeSkill, PyRunner
-from chak.tools.std import FileSystem
+from schema import CaseGraph
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
-FIXTURES = SKILL_DIR / "test" / "fixtures" / "买卖合同纠纷"
+CASE_DIR = SKILL_DIR / "test" / "fixtures" / "买卖合同纠纷"
+sys.path.insert(0, str(SKILL_DIR))
+sys.path.insert(0, str(SKILL_DIR / "scripts"))
+sys.path.insert(0, str(SKILL_DIR / "examples"))
+
+from court_fee_calc import property_fee  # noqa: E402
+from host_example import analyze  # noqa: E402
 
 # ── model config (same resolution path as the app: settings/llm.py) ──
 _SETTINGS = Path.home() / "LawWork" / "settings" / "settings.yaml"
@@ -28,61 +41,71 @@ if not _SETTINGS.exists():
     # legacy filename, migrated by the app on first boot
     _SETTINGS = Path.home() / "LawWork" / "settings" / "models.yaml"
 
-MODEL_URI = "anthropic/claude-sonnet-4-5"
 API_KEY = None
 if _SETTINGS.exists():
     try:
         cfg = yaml.safe_load(_SETTINGS.read_text("utf-8"))
-        API_KEY = cfg["llm"]["anthropic"]["api_key"]
+        API_KEY = cfg["llm"]["deepseek"]["api_key"]
     except (KeyError, TypeError):
         API_KEY = None
 
 
-def _skill_python() -> Path:
-    """The skill's own venv python (created by `uv sync`)."""
-    if sys.platform == "win32":
-        return SKILL_DIR / ".venv" / "Scripts" / "python.exe"
-    return SKILL_DIR / ".venv" / "bin" / "python"
+@pytest.fixture
+def output_dir(request) -> Path:
+    """Where the host wrapper publishes its artifacts.
 
-
-def _build_tools() -> list:
-    skill = ClaudeSkill(str(SKILL_DIR), runner=PyRunner(python=str(_skill_python())))
-    # Read-only access to the fixture case file so the skill can walk the
-    # case folder the same way it would in the app.
-    fs = FileSystem(workdir=str(FIXTURES), mode="r")
-    return [skill, fs]
-
-
-async def _run(prompt: str) -> str:
-    conv = chak.Conversation(
-        MODEL_URI,
-        api_key=API_KEY,
-        system_prompt=(
-            "你是案件分析助手。激活 case-analysis skill，按 SKILL.md 的流程"
-            "分析 fixture 案卷，调用确定性脚本计算时效与诉讼费。"
-            "最后用中文给出简明摘要，包含每个诉请的时效判定结论和诉讼费数字。"
-        ),
-        tools=_build_tools(),
+    Override with --case-graph-out; by default the artifacts land under
+    the repo's ignored tmp/ dir (cases/ is a runtime output dir, not part
+    of the skill).
+    """
+    out = request.config.getoption("--case-graph-out")
+    if out:
+        return Path(out)
+    return (
+        Path(__file__).resolve().parents[2]
+        / "tmp" / "cases" / "买卖合同纠纷" / "analysis"
     )
-    conv.tool.loop.max(40)
-    answer = ""
-    stream = await conv.asend(prompt, stream=True, event=True)
-    async for ev in stream:
-        if type(ev).__name__ == "MessageChunk":
-            answer += ev.content
-    return answer
 
 
 @pytest.mark.asyncio
-async def test_analyze_fixture_case():
+async def test_analyze_fixture_case(output_dir: Path):
     if API_KEY is None:
         pytest.skip("no LLM configured in ~LawWork/settings/settings.yaml")
-    answer = await _run(
-        "请分析 cases 目录下的买卖合同纠纷案卷：读取 case.yaml 和起诉材料，"
-        "按 skill 流程输出案件图谱并给出中文摘要。今天按 2026-11-27 计算时效。"
-    )
-    # The fixture pins the numbers: 750k claim → 11,300 fee; the demand
-    # letter (2024-01-15) restarted the clock → expiry 2027-01-15.
-    assert "11,300" in answer or "11300" in answer
-    assert "2027-01-15" in answer
-    assert "恒泰" in answer  # the defendant made it into the summary
+    graph, summary = await analyze(
+        CASE_DIR, output_dir, today=date(2026, 11, 27))
+    # The fixture pins the numbers: 750k claim → 11,300 fee. For the
+    # limitation rows the verdict must be in-time and the expiry must be a
+    # legal restart date + 3 years — the model may pick any of the
+    # interruption events (demand letter 2024-01-15, signed reconciliation
+    # 2025-05-20, filing 2026-11-20), and each answer is correct.
+    assert graph is not None, "structured output failed (see warnings above)"
+    assert any("恒泰" in p.name for p in graph.parties)
+    # Fees are statutory: every row must match the bracket schedule for its
+    # own amount (catches mental math), and the 750k claim row must exist.
+    assert graph.fees, "no fee rows"
+    for f in graph.fees:
+        expected = property_fee(f.amount)["fee"]
+        assert f.fee == expected, (
+            f"fee {f.fee} != statutory fee {expected} for amount {f.amount}")
+    assert any(f.fee == 11_300 for f in graph.fees), \
+        f"fee rows: {[(f.claim, f.amount, f.fee) for f in graph.fees]}"
+    legal_expiries = {
+        date(2027, 1, 15),   # 催款函 2024-01-15 中断 + 3 年
+        date(2028, 5, 20),   # 对账确认 2025-05-20 中断 + 3 年
+        date(2029, 11, 20),  # 起诉 2026-11-20 中断 + 3 年
+    }
+    rows = [(l.claim, l.expiry, l.verdict, l.start) for l in graph.limitation]
+    assert any(
+        verdict == "in-time" and expiry in legal_expiries
+        for _, expiry, verdict, _ in rows
+    ), f"limitation rows: {rows}"
+    assert summary  # the lawyer-facing summary is part of the output
+    # The wrapper published both artifacts from the same data the host
+    # validated — the json on disk must round-trip to the collected graph.
+    json_path = output_dir / "case-graph.json"
+    html_path = output_dir / "case-graph.html"
+    assert json_path.exists(), f"missing artifact: {json_path}"
+    assert html_path.exists(), f"missing artifact: {html_path}"
+    dumped = json.loads(json_path.read_text(encoding="utf-8"))
+    assert CaseGraph.model_validate(dumped) == graph
+    assert html_path.stat().st_size > 30_000, "html looks empty"

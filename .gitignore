@@ -225,3 +225,5 @@ __marimo__/
 # Skill device-local state — never travels with the repo.
 */uv.lock
 */skill.local.toml
+
+tmp/
