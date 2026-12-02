@@ -1,17 +1,18 @@
 """Render a case graph (case-graph.json) to a self-contained interactive graph.
 
-确定性脚本: CaseGraph JSON → 单文件 HTML（内联 SVG 力导向图 + CSS/JS，零外部依赖，离线可开）。
+确定性脚本: CaseGraph JSON → 单文件 HTML（内联 SVG + CSS/JS，零外部依赖，离线可开）。
 The LLM never touches HTML — the host collects the typed CaseGraph
 (asend(..., returns=CaseGraph)), persists case-graph.json, then invokes
 this script to produce the lawyer-facing case-graph.html.
 
-The view is a real network graph: nodes per entity kind (party / event /
-evidence / claim / issue) with typed edges (timeline chain, participation,
-proves, involves, claim-party), a force layout seeded by type columns so
-the story reads left-to-right: 当事人 → 事件时间线 → 证据 → 诉请 → 争议焦点.
-Interactions: drag nodes, wheel zoom, pan, hover to highlight neighbours,
-click a node/edge for a detail panel (limitation interruptions, court fee,
-evidence paths), verdict filters (在时效内 / 已过时效 / 临界).
+The view is a static layered diagram (no physics simulation, so it never
+jitters): nodes sit in type columns that read left-to-right — 当事人 →
+事件时间线 → 证据 → 诉请 → 争议焦点 — with events ordered top-to-bottom
+by date, evidence rows aligned to the claim they prove, and issue rows
+aligned to the claims they involve. Edges are bezier/straight paths with
+arrowheads per direction (chain, proves, involves, party/against,
+participate). Interactions: drag nodes (position kept), wheel zoom, pan,
+hover to highlight neighbours, click for a detail panel, verdict filters.
 
 Validation: the graph is re-checked against schema.py (the same Pydantic
 model the host used) — render never draws a broken graph.
@@ -53,11 +54,6 @@ INTERRUPTION_LABELS = {
 
 def _esc(s) -> str:
     return str(s if s is not None else "")
-
-
-def _short(s, n) -> str:
-    s = str(s or "")
-    return s if len(s) <= n else s[:n] + "…"
 
 
 # ── Graph model (nodes + edges for the SVG view) ──
@@ -285,16 +281,18 @@ header { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8
 .node .t-amount.v-ok { fill: var(--ok); }
 .node .t-amount.v-bad { fill: var(--bad); }
 .node .t-amount.v-warn { fill: var(--warn); }
-.edge line { stroke: var(--line); stroke-width: 1.3; }
-.edge .hit { stroke: transparent; stroke-width: 14; }
-.edge.e-chain line { stroke: var(--text2); stroke-width: 2; }
-.edge.e-proves line { stroke: var(--ok); opacity: .8; }
-.edge.e-involves line { stroke: var(--warn); opacity: .9; }
-.edge.e-party line { stroke: #2f81f7; stroke-width: 1.6; }
-.edge.e-against line { stroke: #e0554a; stroke-width: 1.6; stroke-dasharray: 5 3; }
-.edge.e-participate line { opacity: .45; }
-.edge.e-links line { opacity: .6; }
-.edge.e-relation line { stroke: var(--text2); stroke-width: 2.5; }
+/* Edge lines: thin; the wide invisible hit path (inline-styled) sits on top
+   for easy clicking. Keep kind overrides off the .hit selector. */
+.edge path { fill: none; stroke: var(--line); stroke-width: 1.2; }
+.edge .hit { pointer-events: stroke; }
+.edge.e-chain path { stroke: var(--text2); stroke-width: 1.5; }
+.edge.e-proves path { stroke: var(--ok); opacity: .8; }
+.edge.e-involves path { stroke: var(--warn); opacity: .9; }
+.edge.e-party path { stroke: #2f81f7; stroke-width: 1.3; }
+.edge.e-against path { stroke: #e0554a; stroke-width: 1.3; stroke-dasharray: 5 3; }
+.edge.e-participate path { opacity: .45; }
+.edge.e-links path { opacity: .6; }
+.edge.e-relation path { stroke: var(--text2); stroke-width: 2; }
 .edge text { font-size: 10px; fill: var(--text2); }
 """
 
@@ -310,7 +308,8 @@ _JS = """
   var EVIDENCE_FORM_LABELS = { document: "书证", electronic: "电子数据", witness: "证人证言", physical: "物证", audio_video: "视听资料" };
   var INTERRUPTION_LABELS = { suit: "起诉/仲裁", demand: "主张权利", agreement: "同意履行" };
   var EDGE_KIND_LABELS = { relation: "关系", chain: "时间线", participate: "参与", proves: "证明", involves: "涉及", party: "请求", against: "相对", links: "关联" };
-  var LEN = { chain: 92, participate: 150, proves: 130, involves: 160, party: 180, against: 180, relation: 260, links: 130 };
+  // Arrowhead per directed edge kind (markers are static defs in the page).
+  var EDGE_MARKER = { chain: "arr-dark", proves: "arr-ok", involves: "arr-warn", party: "arr-blue", against: "arr-red", participate: "arr-dark", links: "arr-dark" };
   var NS = "http://www.w3.org/2000/svg";
 
   function svgEl(tag, cls) {
@@ -346,33 +345,49 @@ _JS = """
   var byId = {};
   var nodes = G.nodes.map(function (n) {
     var s = nodeSize(n);
-    var o = { id: n.id, kind: n.kind, data: n, w: s.w, h: s.h, x: 0, y: 0, vx: 0, vy: 0, seedX: 0, seedY: 0, drag: false };
+    var o = { id: n.id, kind: n.kind, data: n, w: s.w, h: s.h, x: 0, y: 0, seedX: 0, seedY: 0, drag: false };
     byId[n.id] = o;
     return o;
   });
   var edges = G.edges.filter(function (e) { return byId[e.source] && byId[e.target]; }).map(function (e) {
     return { id: e.source + ">" + e.target + "#" + e.kind, kind: e.kind, data: e, source: byId[e.source], target: byId[e.target] };
   });
-  edges.forEach(function (e) { e.len = (LEN[e.kind] || 130) + (e.source.w + e.target.w) / 2; });
 
-  // Seed positions: left-to-right story columns.
+  // ── deterministic layered layout (static; no simulation) ──
   var eventsN = nodes.filter(function (n) { return n.kind === "event"; });
   var claimsN = nodes.filter(function (n) { return n.kind === "claim"; });
   var evdsN = nodes.filter(function (n) { return n.kind === "evidence"; });
   var issuesN = nodes.filter(function (n) { return n.kind === "issue"; });
+  var partiesN = nodes.filter(function (n) { return n.kind === "party"; });
   var CX = 560, W = 1250;
-  var H = Math.max(820, 90 + eventsN.length * 104 + 120);
-  nodes.forEach(function (n) {
-    if (n.kind === "party") {
-      if (n.data.role === "plaintiff") { n.seedX = 140; n.seedY = H * 0.42; }
-      else if (n.data.role === "defendant") { n.seedX = W - 90; n.seedY = H * 0.42; }
-      else { n.seedX = W - 90; n.seedY = H * 0.42 + 180; }
-    }
+  var H = Math.max(820, 90 + eventsN.length * 112 + 120);
+
+  partiesN.forEach(function (n) {
+    if (n.data.role === "plaintiff") { n.seedX = 140; n.seedY = H * 0.42; }
+    else if (n.data.role === "defendant") { n.seedX = W - 90; n.seedY = H * 0.42; }
+    else { n.seedX = W - 90; n.seedY = H * 0.42 + 180; }
   });
-  eventsN.forEach(function (n, i) { n.seedX = CX; n.seedY = 80 + i * 104; });
-  claimsN.forEach(function (n, i) { n.seedX = CX + 250; n.seedY = 90 + i * 130; });
-  evdsN.forEach(function (n, i) { n.seedX = CX - 210; n.seedY = 70 + i * 58; });
-  issuesN.forEach(function (n, i) { n.seedX = CX + 470; n.seedY = 100 + i * 130; });
+  eventsN.forEach(function (n, i) { n.seedX = CX; n.seedY = 80 + i * 112; });
+  claimsN.forEach(function (n, i) { n.seedX = CX + 250; n.seedY = 90 + i * 132; });
+  // Evidence rows align to the claim(s) they prove; issues to the claims
+  // they involve, so related rows sit on the same horizontal band.
+  var claimSeedY = {};
+  claimsN.forEach(function (n) { claimSeedY[n.id] = n.seedY; });
+  var band = {};
+  evdsN.forEach(function (n, i) {
+    var ys = (n.data.proves || []).map(function (id) { return claimSeedY[id]; }).filter(function (v) { return v != null; });
+    var base = ys.length ? ys.reduce(function (a, b) { return a + b; }, 0) / ys.length : 70 + i * 58;
+    var key = Math.round(base / 30);
+    var off = (band[key] || 0) * 32;
+    band[key] = (band[key] || 0) + 1;
+    n.seedX = CX - 210;
+    n.seedY = base + off - 16;
+  });
+  issuesN.forEach(function (n, i) {
+    var ys = (n.data.claims || []).map(function (id) { return claimSeedY[id]; }).filter(function (v) { return v != null; });
+    n.seedX = CX + 470;
+    n.seedY = ys.length ? ys.reduce(function (a, b) { return a + b; }, 0) / ys.length : 100 + i * 132;
+  });
   nodes.forEach(function (n) { n.x = n.seedX; n.y = n.seedY; });
 
   // ── build SVG ──
@@ -382,25 +397,32 @@ _JS = """
     t.setAttribute("text-anchor", "middle");
     t.textContent = s; g.appendChild(t); return t;
   }
-  var defs = svg.querySelector("defs");
-  function marker(id, color) {
-    var m = svgEl("marker");
-    m.setAttribute("id", id); m.setAttribute("viewBox", "0 0 8 8");
-    m.setAttribute("refX", "7"); m.setAttribute("refY", "4");
-    m.setAttribute("markerWidth", "6.5"); m.setAttribute("markerHeight", "6.5");
-    m.setAttribute("orient", "auto");
-    var p = svgEl("path"); p.setAttribute("d", "M0,0 L8,4 L0,8 z"); p.setAttribute("fill", color);
-    m.appendChild(p); defs.appendChild(m);
+  // Edge paths: straight for the vertical event chain, horizontal bezier
+  // for cross-column links so lines sweep around nodes instead of through.
+  function edgePath(e) {
+    var a = e.source, b = e.target;
+    var dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+    var ux = dx / d, uy = dy / d;
+    var ha = a.w / 2 * Math.abs(ux) + a.h / 2 * Math.abs(uy);
+    var hb = b.w / 2 * Math.abs(ux) + b.h / 2 * Math.abs(uy);
+    var sx = a.x + ux * (ha + 3), sy = a.y + uy * (ha + 3);
+    var ex = b.x - ux * (hb + 5), ey = b.y - uy * (hb + 5);
+    if (Math.abs(dx) < 42) return "M" + sx + "," + sy + " L" + ex + "," + ey;
+    var cx = sx + (ex - sx) * 0.5;
+    return "M" + sx + "," + sy + " C" + cx + "," + sy + " " + cx + "," + ey + " " + ex + "," + ey;
   }
-  marker("arr-dark", "#8a8a8a"); marker("arr-ok", "#1a7f37");
 
   edges.forEach(function (e) {
     var g = svgEl("g", "edge e-" + e.kind);
-    var line = svgEl("line");
-    var hit = svgEl("line", "hit");
+    var line = svgEl("path");
+    var hit = svgEl("path", "hit");
+    // Inline styles so kind-specific CSS (e-chain etc.) can never leak onto
+    // the wide invisible hit path.
+    hit.setAttribute("stroke", "transparent");
+    hit.setAttribute("stroke-width", "14");
+    hit.setAttribute("fill", "none");
+    if (EDGE_MARKER[e.kind]) line.setAttribute("marker-end", "url(#" + EDGE_MARKER[e.kind] + ")");
     g.appendChild(line); g.appendChild(hit);
-    if (e.kind === "chain") line.setAttribute("marker-end", "url(#arr-dark)");
-    if (e.kind === "proves") line.setAttribute("marker-end", "url(#arr-ok)");
     if (e.kind === "relation" && e.data.label) {
       var t = svgEl("text", "e-label");
       t.textContent = e.data.label; g.appendChild(t);
@@ -438,7 +460,7 @@ _JS = """
     }
     g.addEventListener("pointerdown", function (ev) { ev.stopPropagation(); onNodeDown(n, ev); });
     g.addEventListener("pointermove", function (ev) { if (dragNode === n) { var p = graphPos(ev); n.x = p.x; n.y = p.y; render(); } });
-    g.addEventListener("pointerup", function () { if (dragNode === n) endDrag(); });
+    g.addEventListener("pointerup", function () { if (dragNode === n) dragNode = null; });
     g.addEventListener("mouseenter", function () { if (!dragNode) setHi(neigh(n), false); });
     g.addEventListener("mouseleave", function () { if (!dragNode && hi && !hi.sticky && hi.center === n.id) setHi(null); });
     viewport.appendChild(g);
@@ -568,11 +590,9 @@ _JS = """
   }
   function onNodeDown(n, ev) {
     try { n.el.setPointerCapture(ev.pointerId); } catch (err) {}
-    dragNode = n; n.drag = true; n.vx = 0; n.vy = 0;
+    dragNode = n; n.drag = true;
     selectNode(n);
-    alpha = Math.max(alpha, 0.25); run();
   }
-  function endDrag() { dragNode.drag = false; dragNode = null; alpha = Math.max(alpha, 0.2); run(); }
 
   panel.addEventListener("click", function (ev) {
     if (ev.target.classList.contains("p-close")) { clearSel(); return; }
@@ -610,7 +630,7 @@ _JS = """
     var r = svg.getBoundingClientRect();
     var cx0 = ev.clientX - r.left, cy0 = ev.clientY - r.top;
     var f = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
-    var z2 = Math.min(3, Math.max(0.25, zoom * f));
+    var z2 = Math.min(2.5, Math.max(0.3, zoom * f));
     panX = cx0 - (cx0 - panX) * (z2 / zoom);
     panY = cy0 - (cy0 - panY) * (z2 / zoom);
     zoom = z2;
@@ -627,63 +647,19 @@ _JS = """
   });
   svg.addEventListener("pointerup", function () { panning = null; });
   svg.addEventListener("dblclick", function (ev) {
-    if (ev.target === svg || ev.target === viewport) { clearSel(); fit(); }
+    if (ev.target === svg || ev.target === viewport) {
+      clearSel();
+      nodes.forEach(function (n) { n.x = n.seedX; n.y = n.seedY; });
+      render(); fit();
+    }
   });
 
-  // ── layout + render ──
-  var alpha = 1, running = false;
-  function run() { if (!running) { running = true; requestAnimationFrame(step); } }
-  function step() {
-    tickOnce(); render();
-    if (alpha > 0.004 || dragNode) requestAnimationFrame(step); else running = false;
-  }
-  function tickOnce() {
-    var i, j, a, b, dx, dy, d, f, fx, fy;
-    for (i = 0; i < nodes.length; i++) {
-      for (j = i + 1; j < nodes.length; j++) {
-        a = nodes[i]; b = nodes[j];
-        dx = b.x - a.x; dy = b.y - a.y; d = Math.hypot(dx, dy) || 0.01;
-        f = 2200 / (d * d);
-        fx = dx / d * f; fy = dy / d * f;
-        a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
-      }
-    }
-    edges.forEach(function (e) {
-      a = e.source; b = e.target;
-      dx = b.x - a.x; dy = b.y - a.y; d = Math.hypot(dx, dy) || 0.01;
-      f = (d - e.len) * 0.05;
-      fx = dx / d * f; fy = dy / d * f;
-      a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
-    });
-    var anchorK = 0.012 * Math.min(1, alpha * 3);
-    nodes.forEach(function (n) {
-      if (n.drag) { n.vx = 0; n.vy = 0; return; }
-      n.vx += (n.seedX - n.x) * anchorK;
-      n.vy += (n.seedY - n.y) * anchorK;
-      n.vx *= 0.82; n.vy *= 0.82;
-      n.x += n.vx; n.y += n.vy;
-    });
-    for (i = 0; i < nodes.length; i++) {
-      for (j = i + 1; j < nodes.length; j++) {
-        a = nodes[i]; b = nodes[j];
-        dx = b.x - a.x; dy = b.y - a.y; d = Math.hypot(dx, dy) || 0.01;
-        var min = (a.w + b.w) / 2 + 16;
-        if (d < min) {
-          f = (min - d) / 2;
-          a.x -= dx / d * f; a.y -= dy / d * f;
-          b.x += dx / d * f; b.y += dy / d * f;
-        }
-      }
-    }
-    alpha *= 0.985;
-    if (alpha < 0.004) alpha = 0;
-  }
+  // ── render ──
   function render() {
     edges.forEach(function (e) {
-      e.line.setAttribute("x1", e.source.x); e.line.setAttribute("y1", e.source.y);
-      e.line.setAttribute("x2", e.target.x); e.line.setAttribute("y2", e.target.y);
-      e.hit.setAttribute("x1", e.source.x); e.hit.setAttribute("y1", e.source.y);
-      e.hit.setAttribute("x2", e.target.x); e.hit.setAttribute("y2", e.target.y);
+      var d = edgePath(e);
+      e.line.setAttribute("d", d);
+      e.hit.setAttribute("d", d);
       if (e.label) {
         e.label.setAttribute("x", (e.source.x + e.target.x) / 2);
         e.label.setAttribute("y", (e.source.y + e.target.y) / 2 - 6);
@@ -703,7 +679,7 @@ _JS = """
     var r = canvas.getBoundingClientRect();
     var bw = maxX - minX + pad * 2, bh = maxY - minY + pad * 2;
     var z = Math.min(r.width / bw, r.height / bh);
-    zoom = Math.max(0.25, Math.min(z, 1.1));
+    zoom = Math.max(0.3, Math.min(z, 1.05));
     panX = r.width / 2 - (minX + (maxX - minX) / 2) * zoom;
     panY = r.height / 2 - (minY + (maxY - minY) / 2) * zoom;
     applyTransform();
@@ -712,8 +688,6 @@ _JS = """
 
   render();
   fit();
-  alpha = 1;
-  run();
 })();
 """
 
@@ -751,7 +725,23 @@ _PAGE = """<!DOCTYPE html>
 <div class="main">
   <div id="canvas">
     <svg id="graph" xmlns="http://www.w3.org/2000/svg">
-      <defs></defs>
+      <defs>
+        <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#8a8a8a"></path>
+        </marker>
+        <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"></path>
+        </marker>
+        <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#b26a00"></path>
+        </marker>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#2f81f7"></path>
+        </marker>
+        <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#e0554a"></path>
+        </marker>
+      </defs>
       <g id="viewport"></g>
     </svg>
     <div class="hint">滚轮缩放 · 拖拽节点 · 点击查看详情 · 双击空白复位<br>{footer}</div>
